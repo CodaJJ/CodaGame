@@ -3,32 +3,36 @@
 // This file is part of CodaGame, licensed under the MIT License.
 // See the LICENSE file in the project root for license information.
 
+using System.Collections.Generic;
 using JetBrains.Annotations;
 
 namespace CodaGame
 {
     /// <summary>
     /// Base class for Capability (pure logic) modules on an Actor.
+    /// Capability instances use default reference equality for lifecycle tracking.
     /// Type-unique per Actor. `ownedTags` / `blockTags` are immutable (set at construction).
     /// Lifecycle: OnInit -> N * (ShouldActivate true -> OnActivate -> N * OnLogicTick/OnShowTick -> OnDeactivate) -> OnDiscard.
-    /// Each LogicTick, the Actor resolves blockTags in priority order before applying lifecycle changes.
+    /// Each LogicTick, an accepted capability blocks peers that own one of its blockTags.
+    /// Blocking dependencies between distinct capabilities on one Actor must be acyclic.
+    /// Execution priority orders activation, deactivation and tick callbacks independently of tag arbitration.
     /// Only OnLogicTick may disable or destroy Actors. Other callbacks must not change Actor lifetime.
     /// </summary>
     public abstract class _ACapability
     {
         [NotNull] private readonly _AActor _m_owner;
         private readonly int _m_priority;
-        private readonly ReadOnlyList<int> _m_ownedTags;
-        private readonly ReadOnlyList<int> _m_blockTags;
+        private readonly List<int> _m_ownedTags;
+        private readonly List<int> _m_blockTags;
         private bool _m_isActive;
         
 
-        protected _ACapability([NotNull] _AActor _owner, int _priority, ReadOnlyList<int> _ownedTags, ReadOnlyList<int> _blockTags)
+        protected _ACapability([NotNull] _AActor _owner, int _priority, IReadOnlyCollection<int> _ownedTags, IReadOnlyCollection<int> _blockTags)
         {
             _m_owner = _owner;
             _m_priority = _priority;
-            _m_ownedTags = _ownedTags;
-            _m_blockTags = _blockTags;
+            _m_ownedTags = _ownedTags.CopyToListOrNull();
+            _m_blockTags = _blockTags.CopyToListOrNull();
         }
         
 
@@ -63,7 +67,9 @@ namespace CodaGame
         protected virtual void OnActivate() { }
         protected virtual void OnDeactivate() { }
         protected internal virtual void OnLogicTick() { }
-        /// <summary>Presentation only. Must not disable or destroy Actors.</summary>
+        /// <summary>
+        /// Presentation only. Must not disable or destroy Actors.
+        /// </summary>
         protected internal virtual void OnShowTick(float _alpha) { }
     }
 }

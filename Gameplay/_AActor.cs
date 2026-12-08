@@ -13,7 +13,8 @@ namespace CodaGame
 {
     /// <summary>
     /// Base MonoBehaviour for all gameplay actors. Owns Attributes (pure data, type-unique)
-    /// and Capabilities (pure logic, type-unique), with per-frame priority-based tag arbitration.
+    /// and Capabilities (pure logic, type-unique). Tag dependencies determine arbitration order;
+    /// priority determines execution order.
     /// Registered with ActorManager while enabled. Transform is driven by built-in
     /// PositionAttribute / RotationAttribute / ScaleAttribute (CodaGame.Base) unless replaced.
     /// Common transform state is exposed directly via `position` / `rotation` / `scale` properties
@@ -22,22 +23,16 @@ namespace CodaGame
     /// For replaced built-ins, query the replacement type; position/rotation/scale still use the stored instance.
     /// </summary>
     [DisallowMultipleComponent]
-    public abstract class _AActor : MonoBehaviour
+    public abstract partial class _AActor : MonoBehaviour
     {
         [SerializeField, RuntimeReadOnly]
         private int _m_priority = 0;
 
         [NotNull] private readonly Dictionary<Type, _AAttribute> _m_attributes = new Dictionary<Type, _AAttribute>();
         [ItemNotNull, NotNull] private readonly List<_AShowSyncAttribute> _m_showSyncAttrs = new List<_AShowSyncAttribute>();
-        [ItemNotNull, NotNull] private readonly List<_ACapability> _m_capabilities = new List<_ACapability>();
-        // Reused scratch buffers: arbitration only sees this frame's accepted higher-priority capabilities.
-        [NotNull] private readonly HashSet<int> _m_resolutionBlockTags = new HashSet<int>();
-        [NotNull] private readonly List<bool> _m_capabilityActivationResults = new List<bool>();
-
-        // Pending Capability add/remove ops (flushed at the start of LogicTick, processed in call order).
-        [NotNull] private List<PendingCapOp> _m_pendingCapOps = new List<PendingCapOp>();
-        [NotNull] private List<PendingCapOp> _m_processingCapOps = new List<PendingCapOp>();
-        private int _m_processingCapOpIndex;
+        [ItemNotNull, NotNull] private List<_ACapability> _m_capabilities = new List<_ACapability>();
+        // Copy the installed list on the first edit. Only LogicTick publishes the edited list.
+        [ItemNotNull] private List<_ACapability> _m_pendingCapabilities;
 
         [NotNull] private PositionAttribute _m_positionAttr;
         [NotNull] private RotationAttribute _m_rotationAttr;
@@ -78,12 +73,16 @@ namespace CodaGame
             if (_scale.HasValue)    _m_scaleAttr.Snap(_scale.Value);
         }
         
-        /// <summary>Returns the Attribute whose concrete type is exactly T, or null if absent.</summary>
+        /// <summary>
+        /// Returns the Attribute whose concrete type is exactly T, or null if absent.
+        /// </summary>
         public T GetAttribute<T>() where T : _AAttribute
         {
             return _m_attributes.TryGetValue(typeof(T), out _AAttribute a) ? (T)a : null;
         }
-        /// <summary>Tries to get the Attribute whose concrete type is exactly T.</summary>
+        /// <summary>
+        /// Tries to get the Attribute whose concrete type is exactly T.
+        /// </summary>
         public bool TryGetAttribute<T>(out T _attr) where T : _AAttribute
         {
             if (_m_attributes.TryGetValue(typeof(T), out _AAttribute a))
@@ -96,10 +95,10 @@ namespace CodaGame
         }
 
         /// <summary>
-        /// Queues a Capability for addition. Actually inserted at the start of the next LogicTick.
-        /// Uniqueness is by concrete type; different derived types may coexist.
+        /// Adds a Capability to the pending list for the next LogicTick. Each concrete type may occur once.
         /// The Capability must belong to this Actor; a mismatched owner is logged and rejected.
-        /// Same-frame Add then Remove of the same instance cancels out as expected (call-order semantics).
+        /// OnInit and OnDiscard run only for instances entering or leaving the final list.
+        /// A cycle between distinct capabilities in the final tag graph rejects the whole pending batch.
         /// </summary>
         public void AddCapability(_ACapability _cap)
         {
@@ -113,7 +112,17 @@ namespace CodaGame
                 Console.LogError(SystemNames.Gameplay, $"Cannot add Capability {_cap.GetType().Name} to Actor {name}: owner does not match this Actor.");
                 return;
             }
-            _m_pendingCapOps.Add(new PendingCapOp(PendingCapOpType.Add, _cap));
+            if (FindCapability(_cap.GetType()) != null)
+            {
+                Console.LogError(SystemNames.Gameplay, $"Duplicate Capability of type {_cap.GetType().Name} on Actor {name}.");
+                return;
+            }
+
+            List<_ACapability> pending = GetPendingCapabilitiesForEdit();
+            int index = 0;
+            while (index < pending.Count && pending[index].priority >= _cap.priority)
+                ++index;
+            pending.Insert(index, _cap);
         }
         /// <summary>
         /// Queues a Capability instance for removal. Actually removed at the start of the next LogicTick.
@@ -125,85 +134,30 @@ namespace CodaGame
                 Console.LogError(SystemNames.Gameplay, $"Cannot remove null Capability from Actor {name}.");
                 return;
             }
-            _m_pendingCapOps.Add(new PendingCapOp(PendingCapOpType.Remove, _cap));
+            int index = (_m_pendingCapabilities ?? _m_capabilities).IndexOf(_cap);
+            if (index >= 0)
+                GetPendingCapabilitiesForEdit().RemoveAt(index);
         }
         /// <summary>
-        /// Queues removal of Capabilities whose concrete type is exactly T — both
-        /// the one in the flushed list (if any) and matching Adds in the processing/pending queues.
-        /// Does not remove derived types.
-        /// Each match gets its own Remove op appended; duplicate-Add error logs are preserved as
-        /// learning signals.
+        /// Queues removal of the instance whose concrete type is exactly T, including pending additions.
         /// </summary>
         public void RemoveCapability<T>() where T : _ACapability
         {
-            // Lifecycle callbacks must also see Adds still being applied in the current batch.
-            for (int i = _m_processingCapOpIndex; i < _m_processingCapOps.Count; ++i)
-            {
-                PendingCapOp op = _m_processingCapOps[i];
-                if (op.type == PendingCapOpType.Add && op.cap.GetType() == typeof(T))
-                    _m_pendingCapOps.Add(new PendingCapOp(PendingCapOpType.Remove, op.cap));
-            }
-
-            // Match every pending Add of T (so an Add+RemoveCapability<T> sequence cancels out).
-            int pendingCount = _m_pendingCapOps.Count;   // snapshot before append
-            for (int i = 0; i < pendingCount; ++i)
-            {
-                PendingCapOp op = _m_pendingCapOps[i];
-                if (op.type == PendingCapOpType.Add && op.cap.GetType() == typeof(T))
-                    _m_pendingCapOps.Add(new PendingCapOp(PendingCapOpType.Remove, op.cap));
-            }
-
-            // And the existing flushed instance, if any.
-            foreach (_ACapability capability in _m_capabilities)
-            {
-                if (capability.GetType() == typeof(T))
-                {
-                    _m_pendingCapOps.Add(new PendingCapOp(PendingCapOpType.Remove, capability));
-                    return;
-                }
-            }
+            T capability = GetCapability<T>();
+            if (capability != null)
+                RemoveCapability(capability);
         }
         /// <summary>
-        /// Returns the Capability whose concrete type is exactly T after applying queued operations.
-        /// Accounts for the remaining processing batch and pending Add/Remove ops.
-        /// Returns null if no exact match will be present; does not match derived types.
+        /// Returns the exact concrete type T from the latest requested list, or null if absent.
+        /// Lifecycle callbacks see the committed batch plus any edits queued for the next tick.
         /// </summary>
         public T GetCapability<T>() where T : _ACapability
         {
-            // Start from flushed state.
-            _ACapability current = null;
-            foreach (_ACapability capability in _m_capabilities)
-            {
-                if (capability.GetType() == typeof(T))
-                {
-                    current = capability;
-                    break;
-                }
-            }
-
-            // During lifecycle callbacks, finish projecting the current batch before next-frame ops.
-            // Include the current op: a Remove is still in the live list during its callbacks.
-            for (int i = _m_processingCapOpIndex; i < _m_processingCapOps.Count; ++i)
-                current = ApplyCapabilityLookupOp<T>(current, _m_processingCapOps[i]);
-
-            // Apply pending ops in call order to converge on the post-flush logical state.
-            for (int i = 0; i < _m_pendingCapOps.Count; ++i)
-                current = ApplyCapabilityLookupOp<T>(current, _m_pendingCapOps[i]);
-            return (T)current;
-        }
-        private static _ACapability ApplyCapabilityLookupOp<T>(_ACapability _current, PendingCapOp _op) where T : _ACapability
-        {
-            if (_op.cap.GetType() != typeof(T))
-                return _current;
-
-            if (_op.type == PendingCapOpType.Add)
-                return _current ?? _op.cap;
-
-            return _current == _op.cap ? null : _current;
+            return (T)FindCapability(typeof(T));
         }
         /// <summary>
         /// Tries to get the Capability whose concrete type is exactly T.
-        /// Same queued-operation semantics as GetCapability&lt;T&gt;.
+        /// Includes the same pending edits as GetCapability&lt;T&gt;.
         /// </summary>
         public bool TryGetCapability<T>(out T _cap) where T : _ACapability
         {
@@ -262,13 +216,13 @@ namespace CodaGame
         
         // ---------- Tick (called by ActorManager) ----------
         /// <summary>
-        /// Per-actor LogicTick body: flush pending capability ops, snapshot show-sync `last`,
-        /// reset frame-local attribute values, resolve activations (priority desc), then run
-        /// OnLogicTick on active capabilities.
+        /// Per-actor LogicTick body: commit pending capabilities, snapshot show-sync `last`,
+        /// reset frame-local attribute values, resolve activations in tag dependency order, then run
+        /// OnLogicTick on active capabilities in descending execution priority.
         /// </summary>
         internal void LogicTick()
         {
-            FlushPendingCapabilityOps();
+            CommitPendingCapabilities();
 
             // Pass 1: snapshot show-sync `last` BEFORE any logic mutates `current`.
             foreach (_AShowSyncAttribute attr in _m_showSyncAttrs)
@@ -278,30 +232,8 @@ namespace CodaGame
             foreach (_AAttribute attr in _m_attributes.Values)
                 attr.OnResetFrameValues();
 
-            // Pass 3: decide all activations before invoking lifecycle callbacks, using only
-            // this frame's accepted higher-priority capabilities to build the blocked-tag set.
-            _m_resolutionBlockTags.Clear();
-            _m_capabilityActivationResults.Clear();
-            foreach (_ACapability cap in _m_capabilities)
-            {
-                bool wantsActive = cap.ShouldActivate();
-                bool blocked = false;
-                foreach (int tag in cap.ownedTags)
-                {
-                    if (_m_resolutionBlockTags.Contains(tag))
-                    {
-                        blocked = true;
-                        break;
-                    }
-                }
-                bool shouldBeActive = wantsActive && !blocked;
-                _m_capabilityActivationResults.Add(shouldBeActive);
-
-                // Only accepted capabilities block later ones. Add after checking to avoid self-blocking.
-                if (shouldBeActive)
-                    foreach (int tag in cap.blockTags)
-                        _m_resolutionBlockTags.Add(tag);
-            }
+            // Pass 3: sample every capability once, then resolve blockers before their targets.
+            ResolveCapabilityActivations();
 
             // Pass 4: apply only state changes. Release outgoing capabilities before activating
             // their replacements; persistent capabilities keep their activation cycle.
@@ -344,40 +276,41 @@ namespace CodaGame
                 attr.OnShowSync(_alpha);
         }
         
-        internal void FlushPendingCapabilityOps()
+        private void CommitPendingCapabilities()
         {
-            if (_m_pendingCapOps.Count == 0 || _m_processingCapOps.Count != 0)
+            List<_ACapability> next = _m_pendingCapabilities;
+            if (next == null)
                 return;
 
-            // Reuse two buffers. Lifecycle callbacks append to next frame's queue, never this batch.
-            List<PendingCapOp> batch = _m_pendingCapOps;
-            _m_pendingCapOps = _m_processingCapOps;
-            _m_processingCapOps = batch;
-
-            // Process in call order: Add(cap) followed by Remove(cap) cancels out (cap goes through
-            // OnInit then OnDiscard); Remove(old) then Add(new) of same type swaps cleanly.
-            try
+            _m_pendingCapabilities = null;
+            List<_ACapability> previous = _m_capabilities;
+            if (next.SequenceEqualByReference(previous))
+                return;
+            int[] order = BuildArbitrationOrder(next, out string cycle);
+            if (order == null)
             {
-                for (_m_processingCapOpIndex = 0; _m_processingCapOpIndex < batch.Count; ++_m_processingCapOpIndex)
-                {
-                    PendingCapOp op = batch[_m_processingCapOpIndex];
-                    if (op.type == PendingCapOpType.Remove)
-                        ApplyRemoveCapability(op.cap);
-                    else
-                        ApplyAddCapability(op.cap);
-                }
+                Console.LogError(SystemNames.Gameplay, $"Rejected capability batch on Actor {name}. Tag blocking cycle: {cycle}");
+                return;
             }
-            finally
+
+            // Publish before callbacks so a callback's edits start from the newly installed list.
+            _m_capabilities = next;
+            _m_arbitrationOrder = order;
+
+            // Release outgoing instances in reverse execution order, then initialize incoming ones.
+            for (int i = previous.Count - 1; i >= 0; --i)
             {
-                // On exception, do not replay attempted operations. Keep the untouched tail
-                // ahead of callback-generated operations, preserving their original call order.
-                if (_m_processingCapOpIndex < batch.Count)
-                {
-                    batch.RemoveRange(0, _m_processingCapOpIndex + 1);
-                    _m_pendingCapOps.InsertRange(0, batch);
-                }
-                batch.Clear();
-                _m_processingCapOpIndex = 0;
+                _ACapability cap = previous[i];
+                if (next.Contains(cap))
+                    continue;
+                if (cap.isActive)
+                    cap.Deactivate();
+                cap.OnDiscard();
+            }
+            foreach (_ACapability cap in next)
+            {
+                if (!previous.Contains(cap))
+                    cap.OnInit();
             }
         }
 
@@ -427,7 +360,7 @@ namespace CodaGame
                 DeactivateAllCapabilities();
             }
 
-            // Discard capabilities then attributes in reverse registration order.
+            // Discard installed capabilities in reverse execution order, then discard attributes.
             for (int i = _m_capabilities.Count - 1; i >= 0; i--)
                 _m_capabilities[i].OnDiscard();
             _m_capabilities.Clear();
@@ -436,7 +369,7 @@ namespace CodaGame
                 attr.OnDiscard();
             _m_attributes.Clear();
             _m_showSyncAttrs.Clear();
-            _m_pendingCapOps.Clear();
+            _m_pendingCapabilities = null;
         }
 
         // Factories may return null to use the default. Foreign instances are rejected before
@@ -465,41 +398,16 @@ namespace CodaGame
             _attr.OnInit();
         }
 
-        private void ApplyAddCapability([NotNull] _ACapability _cap)
+        private List<_ACapability> GetPendingCapabilitiesForEdit()
         {
-            Type t = _cap.GetType();
-            foreach (_ACapability capability in _m_capabilities)
-            {
-                if (capability.GetType() == t)
-                {
-                    Console.LogError(SystemNames.Gameplay, $"Duplicate Capability of type {t.Name} on Actor {name}.");
-                    return;
-                }
-            }
-
-            // Insert to keep priority desc; stable insertion among equal priorities.
-            int insertAt = _m_capabilities.Count;
-            for (int j = 0; j < _m_capabilities.Count; ++j)
-            {
-                if (_m_capabilities[j].priority < _cap.priority)
-                {
-                    insertAt = j;
-                    break;
-                }
-            }
-            _m_capabilities.Insert(insertAt, _cap);
-            _cap.OnInit();
+            return _m_pendingCapabilities ??= new List<_ACapability>(_m_capabilities);
         }
-        private void ApplyRemoveCapability([NotNull] _ACapability _cap)
+        private _ACapability FindCapability(Type _type)
         {
-            int idx = _m_capabilities.IndexOf(_cap);
-            if (idx < 0)
-                return;   // already removed or never added
-
-            if (_cap.isActive)
-                _cap.Deactivate();
-            _m_capabilities.RemoveAt(idx);
-            _cap.OnDiscard();
+            foreach (_ACapability cap in _m_pendingCapabilities ?? _m_capabilities)
+                if (cap.GetType() == _type)
+                    return cap;
+            return null;
         }
         private void DeactivateAllCapabilities()
         {
@@ -510,22 +418,6 @@ namespace CodaGame
                 _ACapability cap = _m_capabilities[i];
                 if (cap.isActive)
                     cap.Deactivate();
-            }
-        }
-
-
-        private enum PendingCapOpType : byte
-        {
-            Add, Remove
-        }
-        private readonly struct PendingCapOp
-        {
-            public readonly PendingCapOpType type;
-            [NotNull] public readonly _ACapability cap;
-            public PendingCapOp(PendingCapOpType _type, [NotNull] _ACapability _cap)
-            {
-                type = _type;
-                cap = _cap;
             }
         }
     }

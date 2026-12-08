@@ -57,6 +57,34 @@ namespace CodaGame
         #region List
 
         /// <summary>
+        /// Copies the elements in enumeration order. Returns null for a null or empty source.
+        /// </summary>
+        public static List<T> CopyToListOrNull<T>(this IReadOnlyCollection<T> _source)
+        {
+            return _source == null || _source.Count == 0 ? null : new List<T>(_source);
+        }
+
+        /// <summary>
+        /// Returns true when both lists contain the same object references in the same order.
+        /// Returns false when <paramref name="_other"/> is null.
+        /// </summary>
+        /// <exception cref="ArgumentNullException"><paramref name="_list"/> is null.</exception>
+        public static bool SequenceEqualByReference<T>([NotNull] this List<T> _list, List<T> _other)
+            where T : class
+        {
+            if (_list == null)
+                throw new ArgumentNullException(nameof(_list));
+            if (_list == _other)
+                return true;
+            if (_other == null || _list.Count != _other.Count)
+                return false;
+            for (int i = 0; i < _list.Count; ++i)
+                if (!ReferenceEquals(_list[i], _other[i]))
+                    return false;
+            return true;
+        }
+
+        /// <summary>
         /// Get the first element of the list, and remove it from the list.
         /// </summary>
         public static T GetFirstAndRemove<T>(this List<T> _list)
