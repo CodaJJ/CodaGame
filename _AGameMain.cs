@@ -147,6 +147,8 @@ namespace CodaGame
 
             Physics.autoSyncTransforms = false;
             Physics2D.autoSyncTransforms = false;
+            Physics.simulationMode = SimulationMode.Script;
+            Physics2D.simulationMode = SimulationMode2D.Script;
 
             _m_logicLoopTask.Run();
             _m_showLoopTask.Run();
@@ -296,10 +298,7 @@ namespace CodaGame
                     inputTimeExclusive = boundaryWallTime;
                     CodaGame.Base.PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
 
-                    Physics.SyncTransforms();
-                    Physics2D.SyncTransforms();
-
-                    LogicTick();
+                    LogicTick(1f / fps);
 
                     // Increment then record AFTER LogicTick: matches the original semantic
                     // where logicFrameCount inside LogicTick is "ticks completed so far".
@@ -327,9 +326,17 @@ namespace CodaGame
             }
 
 
-            private void LogicTick()
+            /// <summary>
+            /// Syncs scene transforms for gameplay queries, then advances both default physics
+            /// worlds after actors have submitted movement and forces for this logic frame.
+            /// </summary>
+            private void LogicTick(float _step)
             {
+                Physics.SyncTransforms();
+                Physics2D.SyncTransforms();
                 ActorManager.instance.LogicTick();
+                Physics.Simulate(_step);
+                Physics2D.Simulate(_step);
             }
         }
         private class ShowLoop : _AEveryFrameContinuousTask

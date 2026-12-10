@@ -15,8 +15,8 @@ namespace CodaGame
     /// Base MonoBehaviour for all gameplay actors. Owns Attributes (pure data, type-unique)
     /// and Capabilities (pure logic, type-unique). Tag dependencies determine arbitration order;
     /// priority determines execution order.
-    /// Registered with ActorManager while enabled. Transform is driven by built-in
-    /// PositionAttribute / RotationAttribute / ScaleAttribute (CodaGame.Base) unless replaced.
+    /// The Actor Transform holds the logic pose. The built-in position, rotation and scale
+    /// Attributes interpolate that pose during ShowTick when a presentation child is assigned.
     /// Common transform state is exposed directly via `position` / `rotation` / `scale` properties
     /// and the `Snap(...)` method; the underlying attributes are still retrievable via
     /// GetAttribute&lt;T&gt;() using their exact concrete type when `last` or fancy access is needed.
@@ -27,6 +27,8 @@ namespace CodaGame
     {
         [SerializeField, RuntimeReadOnly]
         private int _m_priority = 0;
+        [SerializeField, RuntimeReadOnly]
+        private Transform _m_showRoot;
 
         [NotNull] private readonly Dictionary<Type, _AAttribute> _m_attributes = new Dictionary<Type, _AAttribute>();
         [ItemNotNull, NotNull] private readonly List<_AShowSyncAttribute> _m_showSyncAttrs = new List<_AShowSyncAttribute>();
@@ -45,18 +47,15 @@ namespace CodaGame
         public int priority { get { return _m_priority; } }
 
         /// <summary>
-        /// World-space position. Setter writes the logic-frame `current`; smooth interpolation
-        /// to the Transform happens automatically each ShowTick. Use Snap(position: ...) for instant moves.
+        /// World position of the logic root. Use Snap for a teleport that also resets interpolation.
         /// </summary>
         public Vector3 position { get { return _m_positionAttr.current; } set { _m_positionAttr.current = value; } }
         /// <summary>
-        /// World-space rotation. Setter writes the logic-frame `current`; smooth slerp
-        /// to the Transform happens automatically each ShowTick. Use Snap(rotation: ...) for instant changes.
+        /// World rotation of the logic root.
         /// </summary>
         public Quaternion rotation { get { return _m_rotationAttr.current; } set { _m_rotationAttr.current = value; } }
         /// <summary>
-        /// Local scale. Setter writes the logic-frame `current`; smooth interpolation
-        /// to the Transform happens automatically each ShowTick. Use Snap(scale: ...) for instant changes.
+        /// Local scale of the logic root.
         /// </summary>
         public Vector3 scale { get { return _m_scaleAttr.current; } set { _m_scaleAttr.current = value; } }
         
@@ -261,8 +260,8 @@ namespace CodaGame
             }
         }
         /// <summary>
-        /// Per-actor ShowTick body: run OnShowTick on active capabilities, then OnShowSync on
-        /// show-sync attributes (interpolation to view layer).
+        /// Runs OnShowTick on active capabilities, then interpolates show-sync attributes
+        /// when the Actor has a presentation root.
         /// Presentation callbacks must not disable or destroy Actors.
         /// </summary>
         internal void ShowTick(float _alpha)
@@ -272,8 +271,12 @@ namespace CodaGame
                 if (cap.isActive)
                     cap.OnShowTick(_alpha);
             }
+
+            if (_m_showRoot == null)
+                return;
+
             foreach (_AShowSyncAttribute attr in _m_showSyncAttrs)
-                attr.OnShowSync(_alpha);
+                attr.OnShowSync(_m_showRoot, _alpha);
         }
         
         private void CommitPendingCapabilities()
@@ -318,6 +321,12 @@ namespace CodaGame
         // ---------- Unity lifecycle ----------
         private void Awake()
         {
+            if (_m_showRoot != null && _m_showRoot.parent != transform)
+            {
+                Console.LogError(SystemNames.Gameplay, $"Show root must be a direct child of Actor {name}.");
+                _m_showRoot = null;
+            }
+
             // Built-in transform sync attributes.
             _m_positionAttr = ValidateAttributeOwner(CreatePositionAttribute()) ?? new PositionAttribute(this);
             _m_rotationAttr = ValidateAttributeOwner(CreateRotationAttribute()) ?? new RotationAttribute(this);
