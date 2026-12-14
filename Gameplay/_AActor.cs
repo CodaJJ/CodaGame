@@ -14,7 +14,7 @@ namespace CodaGame
     /// <summary>
     /// Base MonoBehaviour for all gameplay actors. Owns Attributes (pure data, type-unique)
     /// and Capabilities (pure logic, type-unique). Tag dependencies determine arbitration order;
-    /// priority determines execution order.
+    /// phases order gameplay execution across all actors.
     /// The Actor Transform holds the logic pose. The built-in position, rotation and scale
     /// Attributes interpolate that pose during ShowTick when a presentation child is assigned.
     /// Common transform state is exposed directly via `position` / `rotation` / `scale` properties
@@ -26,8 +26,6 @@ namespace CodaGame
     public abstract partial class _AActor : MonoBehaviour
     {
         [SerializeField, RuntimeReadOnly]
-        private int _m_priority = 0;
-        [SerializeField, RuntimeReadOnly]
         private Transform _m_showRoot;
 
         [NotNull] private readonly Dictionary<Type, _AAttribute> _m_attributes = new Dictionary<Type, _AAttribute>();
@@ -35,6 +33,8 @@ namespace CodaGame
         [ItemNotNull, NotNull] private List<_ACapability> _m_capabilities = new List<_ACapability>();
         // Copy the installed list on the first edit. Only LogicTick publishes the edited list.
         [ItemNotNull] private List<_ACapability> _m_pendingCapabilities;
+        // Retained only between publishing this frame's list and dispatching its lifecycle callbacks.
+        [ItemNotNull] private List<_ACapability> _m_previousCapabilities;
 
         [NotNull] private PositionAttribute _m_positionAttr;
         [NotNull] private RotationAttribute _m_rotationAttr;
@@ -43,8 +43,6 @@ namespace CodaGame
         private bool _m_isRegistered;
         private bool _m_attributesLocked;
 
-
-        public int priority { get { return _m_priority; } }
 
         /// <summary>
         /// World position of the logic root. Use Snap for a teleport that also resets interpolation.
@@ -119,7 +117,7 @@ namespace CodaGame
 
             List<_ACapability> pending = GetPendingCapabilitiesForEdit();
             int index = 0;
-            while (index < pending.Count && pending[index].priority >= _cap.priority)
+            while (index < pending.Count && pending[index].phase <= _cap.phase)
                 ++index;
             pending.Insert(index, _cap);
         }
@@ -214,28 +212,19 @@ namespace CodaGame
         
         
         // ---------- Tick (called by ActorManager) ----------
-        /// <summary>
-        /// Per-actor LogicTick body: commit pending capabilities, snapshot show-sync `last`,
-        /// reset frame-local attribute values, resolve activations in tag dependency order, then run
-        /// OnLogicTick on active capabilities in descending execution priority.
-        /// </summary>
-        internal void LogicTick()
+        internal void CaptureLast()
         {
-            CommitPendingCapabilities();
-
-            // Pass 1: snapshot show-sync `last` BEFORE any logic mutates `current`.
             foreach (_AShowSyncAttribute attr in _m_showSyncAttrs)
                 attr.OnCaptureLast();
-
-            // Pass 2: clear last frame's contributions even when their capabilities are inactive.
+        }
+        internal void AdvanceFrameValues()
+        {
             foreach (_AAttribute attr in _m_attributes.Values)
-                attr.OnResetFrameValues();
-
-            // Pass 3: sample every capability once, then resolve blockers before their targets.
-            ResolveCapabilityActivations();
-
-            // Pass 4: apply only state changes. Release outgoing capabilities before activating
-            // their replacements; persistent capabilities keep their activation cycle.
+                attr.OnAdvanceFrameValues();
+        }
+        internal void ApplyCapabilityActivations()
+        {
+            // Release outgoing capabilities before activating their replacements.
             for (int i = _m_capabilities.Count - 1; i >= 0; --i)
             {
                 _ACapability cap = _m_capabilities[i];
@@ -248,13 +237,23 @@ namespace CodaGame
                 if (_m_capabilityActivationResults[i] && !cap.isActive)
                     cap.Activate();
             }
-
-            // Pass 5: OnLogicTick for active capabilities in priority desc order.
-            // Only these callbacks may disable or destroy Actors; stop before advancing the iterator.
+        }
+        internal void CollectActivePhases([NotNull] List<int> _phases)
+        {
+            foreach (_ACapability cap in _m_capabilities)
+                if (cap.isActive && !_phases.Contains(cap.phase))
+                    _phases.Add(cap.phase);
+        }
+        internal void LogicTick(int _phase)
+        {
             foreach (_ACapability cap in _m_capabilities)
             {
-                if (cap.isActive)
-                    cap.OnLogicTick();
+                if (cap.phase > _phase)
+                    break;
+                if (cap.phase != _phase || !cap.isActive)
+                    continue;
+                cap.OnLogicTick();
+                // Only these callbacks may disable or destroy Actors.
                 if (this == null || !isActiveAndEnabled)
                     return;
             }
@@ -279,15 +278,14 @@ namespace CodaGame
                 attr.OnShowSync(_m_showRoot, _alpha);
         }
         
-        private void CommitPendingCapabilities()
+        internal void CommitPendingCapabilities()
         {
             List<_ACapability> next = _m_pendingCapabilities;
             if (next == null)
                 return;
 
             _m_pendingCapabilities = null;
-            List<_ACapability> previous = _m_capabilities;
-            if (next.SequenceEqualByReference(previous))
+            if (next.SequenceEqualByReference(_m_capabilities))
                 return;
             int[] order = BuildArbitrationOrder(next, out string cycle);
             if (order == null)
@@ -296,21 +294,28 @@ namespace CodaGame
                 return;
             }
 
-            // Publish before callbacks so a callback's edits start from the newly installed list.
+            _m_previousCapabilities = _m_capabilities;
             _m_capabilities = next;
             _m_arbitrationOrder = order;
+        }
+        internal void DispatchCapabilityChanges()
+        {
+            List<_ACapability> previous = _m_previousCapabilities;
+            if (previous == null)
+                return;
 
+            _m_previousCapabilities = null;
             // Release outgoing instances in reverse execution order, then initialize incoming ones.
             for (int i = previous.Count - 1; i >= 0; --i)
             {
                 _ACapability cap = previous[i];
-                if (next.Contains(cap))
+                if (_m_capabilities.Contains(cap))
                     continue;
                 if (cap.isActive)
                     cap.Deactivate();
                 cap.OnDiscard();
             }
-            foreach (_ACapability cap in next)
+            foreach (_ACapability cap in _m_capabilities)
             {
                 if (!previous.Contains(cap))
                     cap.OnInit();
@@ -345,6 +350,7 @@ namespace CodaGame
         {
             if (!_m_isRegistered)
             {
+                ClearFrameValues();
                 _m_isRegistered = true;
                 ActorManager.instance.Register(this);
             }
@@ -379,6 +385,7 @@ namespace CodaGame
             _m_attributes.Clear();
             _m_showSyncAttrs.Clear();
             _m_pendingCapabilities = null;
+            _m_previousCapabilities = null;
         }
 
         // Factories may return null to use the default. Foreign instances are rejected before
@@ -418,10 +425,14 @@ namespace CodaGame
                     return cap;
             return null;
         }
+        private void ClearFrameValues()
+        {
+            foreach (_AAttribute attr in _m_attributes.Values)
+                attr.OnClearFrameValues();
+        }
         private void DeactivateAllCapabilities()
         {
-            // Iterate in reverse priority order (low priority first out) for symmetry with the
-            // activation pass.
+            // Reverse the activation order.
             for (int i = _m_capabilities.Count - 1; i >= 0; --i)
             {
                 _ACapability cap = _m_capabilities[i];

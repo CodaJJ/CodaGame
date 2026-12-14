@@ -15,29 +15,30 @@ namespace CodaGame
     /// Lifecycle: OnInit -> N * (ShouldActivate true -> OnActivate -> N * OnLogicTick/OnShowTick -> OnDeactivate) -> OnDiscard.
     /// Each LogicTick, an accepted capability blocks peers that own one of its blockTags.
     /// Blocking dependencies between distinct capabilities on one Actor must be acyclic.
-    /// Execution priority orders activation, deactivation and tick callbacks independently of tag arbitration.
+    /// Logic phases run in ascending order across all actors, independently of tag arbitration.
+    /// Capabilities in the same phase must not depend on one another's execution order.
     /// Only OnLogicTick may disable or destroy Actors. Other callbacks must not change Actor lifetime.
     /// </summary>
     public abstract class _ACapability
     {
         [NotNull] private readonly _AActor _m_owner;
-        private readonly int _m_priority;
+        private readonly int _m_phase;
         private readonly List<int> _m_ownedTags;
         private readonly List<int> _m_blockTags;
         private bool _m_isActive;
         
 
-        protected _ACapability([NotNull] _AActor _owner, int _priority, IReadOnlyCollection<int> _ownedTags, IReadOnlyCollection<int> _blockTags)
+        protected _ACapability([NotNull] _AActor _owner, int _phase, IReadOnlyCollection<int> _ownedTags, IReadOnlyCollection<int> _blockTags)
         {
             _m_owner = _owner;
-            _m_priority = _priority;
+            _m_phase = _phase;
             _m_ownedTags = _ownedTags.CopyToListOrNull();
             _m_blockTags = _blockTags.CopyToListOrNull();
         }
         
 
         [NotNull] public _AActor owner { get { return _m_owner; } }
-        public int priority { get { return _m_priority; } }
+        public int phase { get { return _m_phase; } }
         public ReadOnlyList<int> ownedTags { get { return _m_ownedTags; } }
         public ReadOnlyList<int> blockTags { get { return _m_blockTags; } }
         public bool isActive { get { return _m_isActive; } }

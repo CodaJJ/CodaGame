@@ -14,9 +14,10 @@ namespace CodaGame
         [NotNull] internal static ActorManager instance { get { return _g_instance ??= new ActorManager(); } }
 
 
-        [ItemNotNull, NotNull] private readonly List<_AActor> _m_actors = new List<_AActor>();
+        [ItemNotNull, NotNull] private readonly List<_AActor> _m_actors;
         // Only registration is deferred during a tick. Unregister removes from both lists immediately.
-        [ItemNotNull, NotNull] private readonly List<_AActor> _m_pendingActors = new List<_AActor>();
+        [ItemNotNull, NotNull] private readonly List<_AActor> _m_pendingActors;
+        [NotNull] private readonly List<int> _m_phases;
         private int _m_nextActorIndex;
         private bool _m_isLogicTicking;
         private bool _m_isShowTicking;
@@ -24,6 +25,9 @@ namespace CodaGame
 
         private ActorManager()
         {
+            _m_actors = new List<_AActor>();
+            _m_pendingActors = new List<_AActor>();
+            _m_phases = new List<int>();
         }
 
 
@@ -34,8 +38,8 @@ namespace CodaGame
 
             if (_m_isLogicTicking || _m_isShowTicking)
                 _m_pendingActors.Add(_actor);
-            else
-                InsertActorSorted(_actor);
+            else if (_actor != null && _actor.isActiveAndEnabled)
+                _m_actors.Add(_actor);
         }
         internal void Unregister([NotNull] _AActor _actor)
         {
@@ -58,11 +62,36 @@ namespace CodaGame
         internal void LogicTick()
         {
             _m_isLogicTicking = true;
-            _m_nextActorIndex = 0;
             try
             {
-                while (_m_nextActorIndex < _m_actors.Count)
-                    _m_actors[_m_nextActorIndex++].LogicTick();
+                // Publish all pending lists first so cross-actor edits from lifecycle hooks wait one frame.
+                foreach (_AActor actor in _m_actors)
+                    actor.CommitPendingCapabilities();
+                foreach (_AActor actor in _m_actors)
+                    actor.DispatchCapabilityChanges();
+
+                foreach (_AActor actor in _m_actors)
+                    actor.CaptureLast();
+                foreach (_AActor actor in _m_actors)
+                    actor.AdvanceFrameValues();
+                foreach (_AActor actor in _m_actors)
+                    actor.ResolveCapabilityActivations();
+
+                _m_phases.Clear();
+                foreach (_AActor actor in _m_actors)
+                {
+                    actor.ApplyCapabilityActivations();
+                    actor.CollectActivePhases(_m_phases);
+                }
+
+                // Only OnLogicTick may remove actors. Keep new registrations pending across all phases.
+                _m_phases.Sort();
+                foreach (int phase in _m_phases)
+                {
+                    _m_nextActorIndex = 0;
+                    while (_m_nextActorIndex < _m_actors.Count)
+                        _m_actors[_m_nextActorIndex++].LogicTick(phase);
+                }
             }
             finally
             {
@@ -90,25 +119,11 @@ namespace CodaGame
         }
         
 
-        private void InsertActorSorted([NotNull] _AActor _actor)
-        {
-            if (_actor == null || !_actor.isActiveAndEnabled)
-                return;
-            int insertAt = _m_actors.Count;
-            for (int i = 0; i < _m_actors.Count; ++i)
-            {
-                if (_m_actors[i].priority < _actor.priority)
-                {
-                    insertAt = i;
-                    break;
-                }
-            }
-            _m_actors.Insert(insertAt, _actor);
-        }
         private void FlushPendingActors()
         {
             foreach (_AActor actor in _m_pendingActors)
-                InsertActorSorted(actor);
+                if (actor != null && actor.isActiveAndEnabled)
+                    _m_actors.Add(actor);
             _m_pendingActors.Clear();
         }
     }

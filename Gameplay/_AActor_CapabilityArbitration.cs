@@ -21,7 +21,7 @@ namespace CodaGame
         [NotNull] private readonly List<bool> _m_capabilityActivationResults = new List<bool>();
 
 
-        private void ResolveCapabilityActivations()
+        internal void ResolveCapabilityActivations()
         {
             _m_resolutionBlockTags.Clear();
             _m_capabilityActivationResults.Clear();

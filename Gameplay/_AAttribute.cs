@@ -9,7 +9,8 @@ namespace CodaGame
 {
     /// <summary>
     /// Base class for all Attribute (pure data) modules on an Actor.
-    /// Type-unique per Actor. Lifecycle: OnInit (Actor Awake) -> OnResetFrameValues each LogicTick -> OnDiscard (Actor OnDestroy).
+    /// Each concrete type is unique per Actor. Frame values are cleared on enable and
+    /// advanced once per LogicTick. Persistent state survives both operations.
     /// Attribute callbacks must not disable or destroy Actors; lifetime changes belong in Capability.OnLogicTick.
     /// </summary>
     public abstract class _AAttribute
@@ -29,12 +30,20 @@ namespace CodaGame
         protected internal virtual void OnInit() { }
 
         /// <summary>
-        /// Resets only this attribute's frame-local contributions to their neutral values.
-        /// Called after show snapshots and before capability activation resolution each LogicTick.
-        /// Preserve persistent state (velocity, contacts, profiles, health, etc.). Do not read or
-        /// mutate other attributes or trigger capabilities: reset order is not a dependency contract.
+        /// Clear current and queued frame values before the Actor registers on enable.
+        /// Attributes with only current-frame values can override this method alone.
         /// </summary>
-        protected internal virtual void OnResetFrameValues() { }
+        protected internal virtual void OnClearFrameValues() { }
+
+        /// <summary>
+        /// Start a new logic frame before capability arbitration. Buffered attributes override
+        /// this method to promote queued values and clear the next-frame buffer.
+        /// Neither frame hook should depend on other attributes or trigger capabilities.
+        /// </summary>
+        protected internal virtual void OnAdvanceFrameValues()
+        {
+            OnClearFrameValues();
+        }
 
         protected internal virtual void OnDiscard() { }
     }
