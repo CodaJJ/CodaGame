@@ -6,7 +6,6 @@
 using System;
 using System.Collections.Generic;
 using JetBrains.Annotations;
-using UnityEngine;
 using UnityEngine.InputSystem;
 using UnityEngine.InputSystem.Utilities;
 
@@ -33,6 +32,7 @@ namespace CodaGame.Base
             // Enable count
             private int _m_enabledCount;
             private int _m_snapshotFrame;
+            private double _m_lastQueuedTime = double.NegativeInfinity;
             private bool _m_isRebinding;
 
 
@@ -192,7 +192,8 @@ namespace CodaGame.Base
                 }
             }
 
-            // Open the snapshot, then consume only events whose frame interval is already known.
+            // Consume each event in the first open frame whose end exceeds its timestamp.
+            // Late events go here too. Completed snapshots must match what gameplay actually saw.
             public void AdvanceLogicFrame(int _logicFrame)
             {
                 if (_logicFrame > _m_snapshotFrame)
@@ -215,7 +216,7 @@ namespace CodaGame.Base
                 int consumed = 0;
                 while (consumed < _m_pendingEvents.Count && _m_pendingEvents[consumed].time < inputTimeExclusive)
                 {
-                    InsertEventToBuffer(_m_pendingEvents[consumed]);
+                    ApplyEventToCurrentFrame(_m_pendingEvents[consumed]);
                     consumed++;
                 }
                 if (consumed > 0)
@@ -302,59 +303,28 @@ namespace CodaGame.Base
             }
             private void QueueContext(InputAction.CallbackContext _ctx)
             {
-                // CallbackContext is only valid during the callback. Copy its data now, but do not
-                // assign a frame until LogicLoop has established the corresponding time interval.
+                // Unity can report an older timestamp after an initial state check or device handoff.
+                // Preserve this action's callback order and clamp only the time used for frame assignment.
                 PendingEvent inputEvent = new PendingEvent
                 {
-                    time = _ctx.time,
+                    time = Math.Max(_ctx.time, _m_lastQueuedTime),
                     started = _ctx.started,
                     canceled = _ctx.canceled,
                     value = _ctx.ReadValueAsObject()
                 };
-                // Preserve callback order for equal timestamps; tolerate delayed/out-of-order events.
-                int index = _m_pendingEvents.Count;
-                while (index > 0 && _m_pendingEvents[index - 1].time > inputEvent.time)
-                    index--;
-                _m_pendingEvents.Insert(index, inputEvent);
+                _m_lastQueuedTime = inputEvent.time;
+                _m_pendingEvents.Add(inputEvent);
             }
-            private void InsertEventToBuffer(PendingEvent _event)
+            private void ApplyEventToCurrentFrame(PendingEvent _event)
             {
-                if (!_AGameMain.instance.TryCalculateLogicFrameIndex(_event.time, out int frameIndex))
-                    return;
-                int frameCount = _m_snapshotFrame;
-
-                if (frameIndex < 0 || frameIndex <= frameCount - _m_actionCtxBuffer.Length)
-                    return;
-
-                int bufferIndex = frameIndex % _m_actionCtxBuffer.Length;
-                ref FrameRecord record = ref _m_actionCtxBuffer[bufferIndex];
-                // Do not create history from before this action was constructed.
-                if (record.frameIndex != frameIndex)
-                    return;
+                ref FrameRecord record = ref _m_actionCtxBuffer[_m_snapshotFrame % _m_actionCtxBuffer.Length];
                 if (_event.started)
                     record.started = true;
                 if (_event.canceled)
                     record.canceled = true;
-                // Older events may arrive after a newer event in the same logic frame. Keep their edges,
-                // but only the latest timestamp determines the final state (equal timestamps use callback order).
-                if (record.hasEvent && _event.time < record.lastEventTime)
-                    return;
-                record.hasEvent = true;
-                record.lastEventTime = _event.time;
                 record.performed = !_event.canceled;
                 // Snapshots share the value boxed when the callback arrived.
                 record.value = _event.value;
-
-                // A timestamped event may belong to an already-created historical frame. Update inherited
-                // state through the gap, stopping at the next event; do not propagate started/canceled edges.
-                for (int frame = frameIndex + 1; frame <= _m_snapshotFrame; frame++)
-                {
-                    ref FrameRecord next = ref _m_actionCtxBuffer[frame % _m_actionCtxBuffer.Length];
-                    if (next.hasEvent)
-                        break;
-                    next.performed = record.performed;
-                    next.value = record.value;
-                }
             }
 
 
@@ -371,12 +341,10 @@ namespace CodaGame.Base
             private struct FrameRecord
             {
                 public int frameIndex;
-                public bool hasEvent;
-                public double lastEventTime;
                 // Events accumulated within this frame.
                 public bool started;
                 public bool canceled;
-                // Final active-input state, overwritten by each event in chronological order.
+                // Final active-input state after applying this frame's callbacks in order.
                 public bool performed;
                 // Boxed action value captured at event time. Canceled events carry null, meaning default.
                 public object value;

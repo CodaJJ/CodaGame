@@ -3,17 +3,25 @@
 // This file is part of CodaGame, licensed under the MIT License.
 // See the LICENSE file in the project root for license information.
 
+using System;
 using CodaGame.Base;
 using JetBrains.Annotations;
 using UnityEngine;
 using UnityEngine.Audio;
 using UnityEngine.InputSystem;
 using UnityEngine.SceneManagement;
+using PlayerInputManager = CodaGame.Base.PlayerInputManager;
 
 namespace CodaGame
 {
     public abstract class _AGameMain : MonoBehaviour
     {
+        private const int _k_defaultLogicFps = 60;
+        private const double _k_defaultMaxDeltaTime = 1.0 / 30.0;
+        // Input snapshots retain this much logic time, including the current frame.
+        private const float _k_inputHistorySeconds = 2f;
+
+
         [NotNull]
         protected internal static _AGameMain instance
         {
@@ -24,9 +32,9 @@ namespace CodaGame
                     // Do NOT route this through Console.LogCrush — Console.Log reads
                     // _AGameMain.instance.logLevel, which re-enters this getter and recurses
                     // until StackOverflow kills the Editor process (no managed catch possible).
-                    // Use UnityEngine.Debug directly to break the cycle.
-                    UnityEngine.Debug.LogError($"[{SystemNames.Main}] GameMain instance is null.");
-                    throw new System.NullReferenceException("GameMain instance is null.");
+                    // Use Debug.LogError directly to break the cycle.
+                    Debug.LogError($"[{SystemNames.Main}] GameMain instance is null.");
+                    throw new NullReferenceException("GameMain instance is null.");
                 }
 
                 return _g_instance;
@@ -52,9 +60,10 @@ namespace CodaGame
         public ELogLevel logLevel = ELogLevel.Debug;
         
         [SerializeField, RuntimeReadOnly]
-        private int _m_logicFps = 60;
-        // Both input snapshots and timestamp boundaries retain this much logic time, including the current frame.
-        private const float _k_inputHistorySeconds = 2f;
+        private int _m_logicFps = _k_defaultLogicFps;
+        [SerializeField, RuntimeReadOnly]
+        [Tooltip("Maximum real seconds added to the logic loop per Update, before game speed. Excess time is discarded.")]
+        private double _m_maxDeltaTime = _k_defaultMaxDeltaTime;
         private int _m_inputHistoryFrameCount;
         [SerializeField, RuntimeReadOnly]
         private string _m_gameVersion = "1.0.0";
@@ -102,22 +111,8 @@ namespace CodaGame
         
         
         internal int inputHistoryFrameCount { get { return _m_inputHistoryFrameCount; } }
-        // Only input timestamps strictly before this boundary have a determined logic frame.
+        // The open frame accepts pending input strictly before this real-time boundary.
         internal double inputTimeExclusive { get { return _m_logicLoopTask.inputTimeExclusive; } }
-
-
-        /// <summary>
-        /// Finds the logic frame containing the given wallclock time, supporting variable gameSpeed and pause.
-        /// Returns false when the time predates the oldest retained boundary or history is not initialized.
-        ///
-        /// Internal: the result is only meaningful for "recent" wallclock times (within the history
-        /// window) and depends on framework-internal state. Outside the framework, use logicFrameCount
-        /// for the current frame.
-        /// </summary>
-        internal bool TryCalculateLogicFrameIndex(double _timeSinceStartup, out int _frame)
-        {
-            return _m_logicLoopTask.TryCalculateLogicFrameIndex(_timeSinceStartup, out _frame);
-        }
 
 
         private void Awake()
@@ -134,8 +129,13 @@ namespace CodaGame
 
             if (_m_logicFps <= 0)
             {
-                Console.LogWarning(SystemNames.Main, "Logic FPS must be greater than 0. Setting to default value of 60.");
-                _m_logicFps = 60;
+                Console.LogWarning(SystemNames.Main, $"Logic FPS must be greater than 0. Setting to default value of {_k_defaultLogicFps}.");
+                _m_logicFps = _k_defaultLogicFps;
+            }
+            if (!(_m_maxDeltaTime > 0) || double.IsInfinity(_m_maxDeltaTime))
+            {
+                Console.LogWarning(SystemNames.Main, "Invalid maximum logic delta time. Using 1/30 second.");
+                _m_maxDeltaTime = _k_defaultMaxDeltaTime;
             }
             _m_inputHistoryFrameCount = Mathf.CeilToInt(_k_inputHistorySeconds * _m_logicFps);
 
@@ -182,21 +182,11 @@ namespace CodaGame
         private class LogicLoop : _AEveryFrameContinuousTask
         {
             [NotNull] private readonly _AGameMain _m_gameMain;
-            [NotNull] private TickRecord[] _m_history = System.Array.Empty<TickRecord>();
 
-            private double _m_lastRealTime;
+            private double _m_lastUnscaledTime;
             private double _m_accumulator;   // wallclock leftover since last tick (gameSpeed enters via interval, not addition)
             private int _m_frameCount;
             private float _m_currentAlpha;
-            private int _m_historyHead;      // index of the most recent record
-            private int _m_historyCount;     // only initialized boundaries may participate in lookup
-
-
-            private struct TickRecord
-            {
-                public double wallTime;   // wallclock at which this frame started
-                public int frame;
-            }
 
 
             public LogicLoop([NotNull] _AGameMain _gameMain)
@@ -211,44 +201,13 @@ namespace CodaGame
             public double inputTimeExclusive { get; private set; }
 
 
-            /// <summary>
-            /// Maps a wallclock time to the logic frame whose window contains it. Walks the history
-            /// ring buffer backward and returns the most recent recorded frame whose start wallclock
-            /// is &lt;= the query time. Out-of-history queries fail; frame 0 is a valid frame, not a fallback.
-            /// The caller must first bound the event time by the current frame's known end; timestamps
-            /// beyond that end cannot be mapped until catch-up has established their boundaries.
-            /// </summary>
-            public bool TryCalculateLogicFrameIndex(double _wallTime, out int _frame)
-            {
-                for (int i = 0; i < _m_historyCount; ++i)
-                {
-                    int idx = (_m_historyHead - i + _m_history.Length) % _m_history.Length;
-                    TickRecord rec = _m_history[idx];
-                    if (rec.wallTime <= _wallTime)
-                    {
-                        _frame = rec.frame;
-                        return true;
-                    }
-                }
-                _frame = default;
-                return false;
-            }
-
-
             protected override void OnRun()
             {
-                double now = Time.realtimeSinceStartupAsDouble;
-                _m_lastRealTime = now;
-                inputTimeExclusive = now;
+                _m_lastUnscaledTime = Time.unscaledTimeAsDouble;
+                inputTimeExclusive = _m_lastUnscaledTime;
                 _m_accumulator = 0;
                 _m_frameCount = 0;
                 _m_currentAlpha = 0f;
-
-                // Seed history with frame 0 starting at startup wallclock.
-                _m_history = new TickRecord[_m_gameMain.inputHistoryFrameCount];
-                _m_historyHead = 0;
-                _m_historyCount = 1;
-                _m_history[0] = new TickRecord { wallTime = now, frame = 0 };
             }
             protected override void OnStop()
             {
@@ -256,30 +215,27 @@ namespace CodaGame
             protected override void OnTick(float _)
             {
                 int fps = _m_gameMain._m_logicFps;
-                double now = Time.realtimeSinceStartupAsDouble;
+                // Unity freezes this timestamp for the frame. A stall after input processing
+                // contributes to the next Update, after the next batch of events is available.
+                double now = Time.unscaledTimeAsDouble;
+                double wallDelta = now - _m_lastUnscaledTime;
+                _m_lastUnscaledTime = now;
 
                 if (fps <= 0)
-                {
-                    _m_lastRealTime = now;
                     return;
-                }
 
                 if (_m_gameMain._m_gameSpeed <= 0f)
                 {
-                    // Paused at entry: skip wallclock that would have been accumulated.
-                    _m_lastRealTime = now;
                     // The open frame spans the pause. Retain any pre-pause accumulator for catch-up;
                     // only consume timestamps earlier than its earliest possible next boundary.
                     inputTimeExclusive = now - _m_accumulator;
-                    CodaGame.Base.PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
+                    PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
                     return;
                 }
 
-                double wallDelta = now - _m_lastRealTime;
-                _m_lastRealTime = now;
-                // Accumulator stores raw wallclock leftover; gameSpeed enters via the interval below
-                // so mid-loop speed changes (slow-mo / speed-up / hit-stop) take effect immediately.
-                _m_accumulator += wallDelta;
+                // Cap only new elapsed time. Keep the full frame time for input boundaries so
+                // events from the discarded gap fall into the first unexecuted frame.
+                _m_accumulator += Math.Min(wallDelta, _m_gameMain._m_maxDeltaTime);
 
                 while (true)
                 {
@@ -292,23 +248,15 @@ namespace CodaGame
                         break;
 
                     _m_accumulator -= interval;
-                    double boundaryWallTime = now - _m_accumulator;
                     // [frame start, frame end): an event exactly at the end belongs to the next frame.
-                    // Resolve input before gameplay, while future events remain pending for catch-up.
-                    inputTimeExclusive = boundaryWallTime;
-                    CodaGame.Base.PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
+                    inputTimeExclusive = now - _m_accumulator;
+                    PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
 
                     LogicTick(1f / fps);
 
-                    // Increment then record AFTER LogicTick: matches the original semantic
-                    // where logicFrameCount inside LogicTick is "ticks completed so far".
-                    _m_frameCount++;
-                    _m_historyHead = (_m_historyHead + 1) % _m_history.Length;
-                    _m_history[_m_historyHead] = new TickRecord { wallTime = boundaryWallTime, frame = _m_frameCount };
-                    if (_m_historyCount < _m_history.Length)
-                        _m_historyCount++;
                     // Open the new frame before the next catch-up tick or ShowTick can query input.
-                    CodaGame.Base.PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
+                    _m_frameCount++;
+                    PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
                 }
 
                 // Alpha: under variable speed, interval depends on current speed. When paused, freeze at 1
