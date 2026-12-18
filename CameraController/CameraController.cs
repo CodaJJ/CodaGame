@@ -90,6 +90,10 @@ namespace CodaGame
         /// </summary>
         public Transform cameraTransform { get { return LogIfDisposed() ? null : _m_cameraTransform; } }
         /// <summary>
+        /// The camera's base position before behaviors, offsets, and constraints are applied.
+        /// </summary>
+        public Vector3 basePosition { get { return LogIfDisposed() ? Vector3.zero : _m_position.baseValue; } }
+        /// <summary>
         /// The position of the camera.
         /// </summary>
         /// <remarks>

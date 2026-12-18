@@ -13,20 +13,9 @@ namespace CodaGame
     /// Public facade for the Stage system. Manages loading and unloading of Unity Scenes as typed Stages.
     /// </summary>
     /// <remarks>
-    /// <para>Two flavors of Stage:</para>
-    /// <list type="bullet">
-    /// <item><b>Main</b> (<see cref="_AMainStage"/>): at most one is loaded at a time. Becomes the Active Scene.
-    /// Loading a new Main automatically unloads the previous one (after the new one finishes loading, no gap).</item>
-    /// <item><b>Overlay</b> (<see cref="_AOverlayStage"/>): any number can coexist. Does not affect the Active Scene
-    /// or other stages. Participates in ref counting.</item>
-    /// </list>
-    /// <para>Only Overlay stages can be unloaded by user code via <see cref="Unload"/>. Main stage lifetime is
-    /// owned entirely by the framework: to leave a Main, load a different Main (e.g. a main-menu stage). There
-    /// is no API to enter a "no Main" state once a Main has been loaded.</para>
-    /// <para><b>Last-call-wins for overlapping LoadMain:</b> Successive <c>LoadMain</c> calls invalidate any
-    /// in-flight Main load — only the most recent target ever becomes <see cref="currentMain"/>, regardless
-    /// of load completion order. Superseded loads cancel themselves (scene unloaded, callback receives null).
-    /// Wrap transitions in <c>Loading.Load</c> when user-visible loading feedback matters.</para>
+    /// <para>Switching Main stages unloads the previous scene completely before loading the next.
+    /// The Base scene is active between Main stages.</para>
+    /// <para>Overlay stages have independent reference counts and leave the Active Scene unchanged.</para>
     /// </remarks>
     public static class Stage
     {
@@ -34,18 +23,18 @@ namespace CodaGame
 
 
         /// <summary>
-        /// The currently loaded Main stage, or null if none. There is at most one Main stage at a time.
+        /// The Main stage owning the Active Scene. Null at startup, between stages and after a failed replacement.
         /// </summary>
         public static _AMainStage currentMain { get { return manager.currentMain; } }
 
 
         /// <summary>
-        /// Load a scene as the Main stage. Loading a new Main loads the new scene first, then atomically
-        /// replaces the previous one (Active Scene + <see cref="currentMain"/>) and unloads it.
+        /// Switch to the requested Main stage, or return the current instance for the same asset.
         /// </summary>
         /// <remarks>
-        /// <para>On failure (load failure or the loaded stage is not an <see cref="_AMainStage"/>), the
-        /// newly loaded scene is unloaded and the existing Main is preserved unchanged.</para>
+        /// <para>Overlapping requests are rejected with an error and a null result, including requests from
+        /// stage lifecycle hooks. The completion callback may start another switch.</para>
+        /// <para>Once the previous Main has been unloaded, a failed load leaves no current Main.</para>
         /// </remarks>
         /// <param name="_sceneAsset">The AssetIndex of the scene to load. The scene's root must carry an <see cref="_AMainStage"/> subclass.</param>
         /// <param name="_complete">Callback invoked when the operation completes. Receives null on failure.</param>
@@ -54,11 +43,11 @@ namespace CodaGame
             manager.LoadMain(_sceneAsset, _complete);
         }
         /// <summary>
-        /// Load a scene as the Main stage, casting to a specific subclass.
+        /// Switch to a Main stage of the requested type. Only a matching stage receives its lifecycle callbacks.
         /// </summary>
         /// <remarks>
-        /// <para>If the loaded Stage is not of type <typeparamref name="T"/>, the newly loaded scene is
-        /// unloaded, the existing Main is preserved unchanged, and the callback receives null.</para>
+        /// Follows the same lifecycle as <see cref="LoadMain(AssetIndex, Action{_AMainStage})"/>.
+        /// A type mismatch releases the newly loaded scene and reports null.
         /// </remarks>
         public static void LoadMain<T>(AssetIndex _sceneAsset, Action<T> _complete = null) where T : _AMainStage
         {
