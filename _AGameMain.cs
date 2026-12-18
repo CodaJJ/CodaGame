@@ -94,11 +94,24 @@ namespace CodaGame
         public float logicAlpha { get { return _m_logicLoopTask.currentAlpha; } }
         /// <summary>
         /// Multiplier on simulation speed. 1 = normal, 0.5 = slow-mo, 2 = double speed, 0 = pause.
-        /// All changes (zero or non-zero) take effect immediately within the current OnTick:
-        /// the catch-up loop re-reads gameSpeed each iteration and recomputes the per-tick interval.
-        /// Negative values are clamped to 0.
+        /// Changing speed preserves progress already made toward the next logic frame.
+        /// Changes made in LogicTick apply to the remaining real time in the same Update.
+        /// Finite negative values are clamped to 0. NaN and infinity are logged and ignored.
         /// </summary>
-        public float gameSpeed { get { return _m_gameSpeed; } set { _m_gameSpeed = Mathf.Max(0f, value); } }
+        public float gameSpeed
+        {
+            get { return _m_gameSpeed; }
+            set
+            {
+                if (float.IsNaN(value) || float.IsInfinity(value))
+                {
+                    Console.LogError(SystemNames.Main, $"Invalid gameSpeed {value}. Keeping {_m_gameSpeed}.");
+                    return;
+                }
+
+                _m_gameSpeed = Mathf.Max(0f, value);
+            }
+        }
         public string gameVersion { get { return _m_gameVersion; } }
         public ReadOnlyList<Transform> uiLayers { get { return _m_uiLayers; } }
         public AudioMixer audioMixer { get { return _m_audioMixer; } }
@@ -177,6 +190,19 @@ namespace CodaGame
         /// the initial <c>Flow</c>, load the first Main <c>Stage</c>, or trigger save-load.
         /// </summary>
         protected abstract void OnStartGame();
+        /// <summary>
+        /// Runs once per logic frame after all actors and both physics simulations have advanced.
+        /// The current frame's input is still available.
+        /// </summary>
+        protected virtual void OnLogicTick() { }
+        /// <summary>
+        /// Runs in LateUpdate after all actors have applied their presentation poses, even while paused.
+        /// </summary>
+        /// <param name="_deltaTime">
+        /// Game seconds since the previous ShowTick, including interpolated logic progress.
+        /// Already accounts for gameSpeed and is zero while the game clock is stationary.
+        /// </param>
+        protected virtual void OnShowTick(float _deltaTime) { }
 
 
         private class LogicLoop : _AEveryFrameContinuousTask
@@ -184,7 +210,7 @@ namespace CodaGame
             [NotNull] private readonly _AGameMain _m_gameMain;
 
             private double _m_lastUnscaledTime;
-            private double _m_accumulator;   // wallclock leftover since last tick (gameSpeed enters via interval, not addition)
+            private double _m_accumulatedGameTime; // Game seconds toward the next logic tick.
             private int _m_frameCount;
             private float _m_currentAlpha;
 
@@ -205,7 +231,7 @@ namespace CodaGame
             {
                 _m_lastUnscaledTime = Time.unscaledTimeAsDouble;
                 inputTimeExclusive = _m_lastUnscaledTime;
-                _m_accumulator = 0;
+                _m_accumulatedGameTime = 0d;
                 _m_frameCount = 0;
                 _m_currentAlpha = 0f;
             }
@@ -224,53 +250,51 @@ namespace CodaGame
                 if (fps <= 0)
                     return;
 
-                if (_m_gameMain._m_gameSpeed <= 0f)
+                // Pauses and discarded stall time shift the input boundary even if no tick runs.
+                float speed = _m_gameMain._m_gameSpeed;
+                double remainingWallTime = speed > 0f ? Math.Min(wallDelta, _m_gameMain._m_maxDeltaTime) : 0d;
+                inputTimeExclusive += wallDelta - remainingWallTime;
+                if (speed <= 0f)
                 {
-                    // The open frame spans the pause. Retain any pre-pause accumulator for catch-up;
-                    // only consume timestamps earlier than its earliest possible next boundary.
-                    inputTimeExclusive = now - _m_accumulator;
                     PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
                     return;
                 }
 
-                // Cap only new elapsed time. Keep the full frame time for input boundaries so
-                // events from the discarded gap fall into the first unexecuted frame.
-                _m_accumulator += Math.Min(wallDelta, _m_gameMain._m_maxDeltaTime);
-
-                while (true)
+                double step = 1.0 / fps;
+                int frameAtStart = _m_frameCount;
+                while (speed > 0f)
                 {
-                    float speed = _m_gameMain._m_gameSpeed;
-                    if (speed <= 0f)
-                        break;   // hit-stop or pause set inside last LogicTick
-
-                    double interval = 1.0 / (fps * speed);   // wallclock per tick at current speed
-                    if (_m_accumulator < interval)
+                    // Convert only up to the next tick. That tick may change speed or pause the game.
+                    double wallTimeToTick = (step - _m_accumulatedGameTime) / speed;
+                    if (remainingWallTime < wallTimeToTick)
+                    {
+                        _m_accumulatedGameTime += remainingWallTime * speed;
                         break;
+                    }
 
-                    _m_accumulator -= interval;
+                    remainingWallTime -= wallTimeToTick;
+                    _m_accumulatedGameTime = 0d;
                     // [frame start, frame end): an event exactly at the end belongs to the next frame.
-                    inputTimeExclusive = now - _m_accumulator;
+                    inputTimeExclusive = now - remainingWallTime;
                     PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
 
-                    LogicTick(1f / fps);
+                    LogicTick((float)step);
+
+                    // Hit-stop discards the rest of this Update. Its inputs belong to the next frame.
+                    speed = _m_gameMain._m_gameSpeed;
+                    if (speed <= 0f)
+                        inputTimeExclusive = now;
 
                     // Open the new frame before the next catch-up tick or ShowTick can query input.
                     _m_frameCount++;
                     PlayerInputManager.instance.AdvanceLogicFrame(_m_frameCount);
                 }
 
-                // Alpha: under variable speed, interval depends on current speed. When paused, freeze at 1
-                // so ShowTick renders the just-ticked end state (visual freeze for hit-stop).
-                float endSpeed = _m_gameMain._m_gameSpeed;
-                if (endSpeed > 0f)
-                {
-                    double currentInterval = 1.0 / (fps * endSpeed);
-                    _m_currentAlpha = Mathf.Clamp01((float)(_m_accumulator / currentInterval));
-                }
-                else
-                {
-                    _m_currentAlpha = 1f;
-                }
+                // Hit-stop already showed the end pose. Keep it until a logic tick supplies a new pose.
+                if (_m_frameCount == frameAtStart && _m_currentAlpha >= 1f)
+                    return;
+
+                _m_currentAlpha = speed > 0f ? (float)(_m_accumulatedGameTime / step) : 1f;
             }
 
 
@@ -285,15 +309,17 @@ namespace CodaGame
                 ActorManager.instance.LogicTick();
                 Physics.Simulate(_step);
                 Physics2D.Simulate(_step);
+                _m_gameMain.OnLogicTick();
             }
         }
         private class ShowLoop : _AEveryFrameContinuousTask
         {
             [NotNull] private readonly _AGameMain _m_gameMain;
+            private double _m_lastShownFrame;
 
 
             public ShowLoop([NotNull] _AGameMain _gameMain)
-                : base("Main Show Loop", UpdateType.LateUpdate, false)
+                : base("Main Show Loop", UpdateType.LateUpdate, true)
             {
                 _m_gameMain = _gameMain;
             }
@@ -301,13 +327,20 @@ namespace CodaGame
 
             protected override void OnRun()
             {
+                _m_lastShownFrame = 0d;
             }
             protected override void OnStop()
             {
             }
-            protected override void OnTick(float _deltaTime)
+            protected override void OnTick(float _)
             {
-                ActorManager.instance.ShowTick(_m_gameMain.logicAlpha);
+                float alpha = _m_gameMain.logicAlpha;
+                double shownFrame = _m_gameMain.logicFrameCount + (double)alpha;
+                float deltaTime = (float)((shownFrame - _m_lastShownFrame) / _m_gameMain.logicFps);
+                _m_lastShownFrame = shownFrame;
+
+                ActorManager.instance.ShowTick(alpha, deltaTime);
+                _m_gameMain.OnShowTick(deltaTime);
             }
         }
     }

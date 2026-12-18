@@ -71,6 +71,8 @@ namespace CodaGame
         /// <summary>
         /// Presentation only. Must not disable or destroy Actors.
         /// </summary>
-        protected internal virtual void OnShowTick(float _alpha) { }
+        /// <param name="_alpha">Interpolation factor between the previous and current logic poses.</param>
+        /// <param name="_deltaTime">Elapsed game seconds since the last ShowTick, including the effect of gameSpeed.</param>
+        protected internal virtual void OnShowTick(float _alpha, float _deltaTime) { }
     }
 }

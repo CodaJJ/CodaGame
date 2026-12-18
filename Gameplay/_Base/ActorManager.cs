@@ -101,14 +101,14 @@ namespace CodaGame
                 FlushPendingActors();
             }
         }
-        internal void ShowTick(float _alpha)
+        internal void ShowTick(float _alpha, float _deltaTime)
         {
             _m_isShowTicking = true;
             _m_nextActorIndex = 0;
             try
             {
                 while (_m_nextActorIndex < _m_actors.Count)
-                    _m_actors[_m_nextActorIndex++].ShowTick(_alpha);
+                    _m_actors[_m_nextActorIndex++].ShowTick(_alpha, _deltaTime);
             }
             finally
             {

@@ -263,12 +263,12 @@ namespace CodaGame
         /// when the Actor has a presentation root.
         /// Presentation callbacks must not disable or destroy Actors.
         /// </summary>
-        internal void ShowTick(float _alpha)
+        internal void ShowTick(float _alpha, float _deltaTime)
         {
             foreach (_ACapability cap in _m_capabilities)
             {
                 if (cap.isActive)
-                    cap.OnShowTick(_alpha);
+                    cap.OnShowTick(_alpha, _deltaTime);
             }
 
             if (_m_showRoot == null)
