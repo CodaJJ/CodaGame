@@ -49,6 +49,10 @@ namespace CodaGame
         /// </summary>
         public Vector3 position { get { return _m_positionAttr.current; } set { _m_positionAttr.current = value; } }
         /// <summary>
+        /// World position of the presentation root, or the logic position when no presentation root is assigned.
+        /// </summary>
+        public Vector3 showPosition { get { return _m_showRoot != null ? _m_showRoot.position : position; } }
+        /// <summary>
         /// World rotation of the logic root.
         /// </summary>
         public Quaternion rotation { get { return _m_rotationAttr.current; } set { _m_rotationAttr.current = value; } }
